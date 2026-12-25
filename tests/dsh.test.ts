@@ -997,4 +997,8 @@ test('DSH penro_context reports actionable errors when queries and changes are m
     penroTool.execute({ action: 'find', queries: ['old'], changes: [] }, { callId: 'c2', agent }),
     /omit "changes" when action is "find"/,
   );
+  await assert.rejects(
+    penroTool.execute({ action: 'find', queries: ['old'], extra: true }, { callId: 'c3', agent }),
+    /unexpected field\(s\) "extra" \(allowed: action, queries, changes\)/,
+  );
 });

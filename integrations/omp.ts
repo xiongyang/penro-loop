@@ -1,7 +1,9 @@
 import { sessionDirectory } from '../src/spi.ts';
-import { ompToolArgs, ompTools } from './omp-compat.ts';
-import { detached, inherit, project, sync } from './omp-context.ts';
-import { instructions, nativeCompaction, registerPiTools, type Host } from './pi-common.ts';
+import { ompTools } from './omp-compat.ts';
+import { detached, project, remember, selectBranch, sync } from './omp-context.ts';
+import { inherit } from './omp-fork.ts';
+import type { Host } from './omp-messages.ts';
+import { instructions, registerOmpTools } from './omp-tools.ts';
 import { PiSession } from './pi-session.ts';
 
 // Match OMP v19.8.12 packages/agent/src/compaction/compaction.ts defaults when no host threshold is available.
@@ -18,27 +20,44 @@ export default function omp(pi: Host) {
   let budgetModel: string | undefined;
   let notice: string | undefined, prepared = false, response: string | undefined;
   const pending = new Map<string, number>();
+  const versions = new Map<string, string>();
+  let requests = 0, reportedCost = 0, peakInput: number | undefined;
 
-  function coreFor(ctx: Host) {
-    const session = ctx.sessionManager.getSessionId();
-    const directory = dirFor(session);
-    if (active?.archive !== directory) {
+  function status(core: PiSession) {
+    return { ...core.status(), requests, reportedCost, peakInput };
+  }
+
+  function coreFor(ctx: Host, rewind = false) {
+    const session = ctx.sessionManager.getSessionId(), directory = dirFor(session);
+    const changed = active?.archive !== directory;
+    if (changed) {
+      versions.clear();
+      requests = reportedCost = 0;
+      peakInput = undefined;
+    }
+    if (!active || changed || rewind) {
       const { id: model, cost, contextWindow = 128000 } = ctx.model ?? {};
-      active = new PiSession({ session, directory, workspace: ctx.cwd, model, cost, usableWindow: budget(contextWindow) });
+      const preset = changed ? undefined : active?.preset;
+      active = new PiSession({ session, directory, workspace: ctx.cwd, model, cost, preset, usableWindow: budget(contextWindow) });
       budgetModel = undefined;
       pending.clear();
     }
     return active;
   }
 
-  const { unavailable, reconcile } = ompTools(pi);
+  function selectedCore(ctx: Host, rewind = false) {
+    const core = coreFor(ctx);
+    return selectBranch(ctx, core, versions) || rewind ? coreFor(ctx, true) : core;
+  }
 
-  const { refresh, shutdown, toolResult } = registerPiTools(pi, coreFor,
-    { loadMode: 'essential', approval: 'write', strict: true }, (ctx, core, callId, args) => {
+  const { unavailable, reconcile } = ompTools(pi);
+  const { refresh, shutdown, toolResult, setNotice, nativeCompaction } = registerOmpTools(pi, coreFor,
+    (ctx, id) => {
       const reason = unavailable(ctx);
       if (reason) throw Error(reason);
-      return { callId: sync(sdk, ctx, core, callId)!, args: ompToolArgs(ctx.model?.api, args) };
-    });
+      const core = selectedCore(ctx);
+      return { core, callId: sync(sdk, ctx, core, id)! };
+    }, (core, key, commit) => remember(core, key, commit, versions), status);
   pi.on('session_shutdown', shutdown);
   pi.on('tool_result', (event: Host, ctx: Host) => {
     // Advisors and side turns share the runner but override its agent. Nested calls return bytes to a program.
@@ -54,10 +73,9 @@ export default function omp(pi: Host) {
     owner = ctx.agent;
     pending.clear();
     await inherit(sdk, event, ctx, dirFor, parent);
-    const core = coreFor(ctx);
-    const rewind = event.type === 'session_tree' || event.type === 'session_clear';
-    sync(sdk, ctx, core, undefined, rewind);
-    core.noticeKind = '';
+    const core = selectedCore(ctx, event.type === 'session_tree' || event.type === 'session_clear');
+    sync(sdk, ctx, core);
+    setNotice(undefined);
     await reconcile(ctx, event.type);
     refresh(ctx, core);
   }
@@ -65,7 +83,7 @@ export default function omp(pi: Host) {
     pi.on(name, open);
 
   async function advance(ctx: Host, newTurn = false) {
-    const core = coreFor(ctx);
+    const core = selectedCore(ctx);
     const { provider, id, cost, contextWindow = 128000 } = ctx.model ?? {};
     const model = `${provider}/${id}/${contextWindow}`;
     if (newTurn || model !== budgetModel) {
@@ -75,8 +93,9 @@ export default function omp(pi: Host) {
     }
     await reconcile(ctx);
     sync(sdk, ctx, core);
-    notice = core.buildTransientNotice(newTurn, !unavailable(ctx));
-    core.noticeKind = !notice ? '' : /\burgent\b/i.test(notice) ? 'urgent' : 'notice';
+    notice = core.buildTransientNotice(newTurn);
+    if (unavailable(ctx)) notice = undefined;
+    setNotice(notice);
     refresh(ctx, core);
   }
   pi.on('before_agent_start', async (event: Host, ctx: Host) => {
@@ -91,7 +110,7 @@ export default function omp(pi: Host) {
   });
   pi.on('context', (event: Host, ctx: Host) => {
     if (!active || detached(event.messages)) return;
-    const messages = project(sdk, ctx, active, event.messages);
+    const messages = project(sdk, ctx, active, event.messages, versions);
     if (!notice || ctx.isIdle() || unavailable(ctx)) return { messages };
     const reminder = { role: 'user', attribution: 'agent', synthetic: true, content: notice, timestamp: 0 };
     return { messages: messages.concat(reminder) };
@@ -116,10 +135,13 @@ export default function omp(pi: Host) {
     if (!Number.isSafeInteger(input)) return;
     const cached = !u.tokensMissing && input === billed ? u.cacheRead : undefined;
     core.recordUsage({ input, cached, output: u.output ?? 0, cost: u.cost?.total });
+    requests++;
+    reportedCost += u.cost?.total ?? 0;
+    peakInput = Math.max(peakInput ?? 0, input);
     if (event.type === 'assistant_message') pending.set(key, count + 1);
     response = key;
     notice = undefined;
-    core.noticeKind = '';
+    setNotice(undefined);
     refresh(ctx, core);
   }
   pi.on('assistant_message', assistant);
@@ -131,7 +153,7 @@ export default function omp(pi: Host) {
     if (event.toolResults?.length || m.stopDetails?.type === 'pause_turn') return advance(ctx);
   });
   pi.on('session_compact', (_: Host, ctx: Host) => {
-    const core = coreFor(ctx);
+    const core = selectedCore(ctx);
     core.nativeCompacted();
     notice = undefined;
     sync(sdk, ctx, core);
@@ -143,9 +165,9 @@ export default function omp(pi: Host) {
     prepared = false;
     if (event.willContinue) return;
     pending.clear();
-    const core = coreFor(ctx);
+    const core = selectedCore(ctx);
     sync(sdk, ctx, core);
-    core.noticeKind = '';
+    setNotice(undefined);
     refresh(ctx, core);
   });
 }

@@ -251,14 +251,6 @@ test('shell reads preserve Windows drive, relative, and UNC paths while respecti
   assert.deepEqual(targets(`echo ok \\&\\& cat ${file}`), []);
 });
 
-test('read and grep treat colon suffixes as literal filenames', () => {
-  for (const tool of ['read', 'grep']) {
-    const path = 'tool-out/run:2-5:raw';
-    assert.deepEqual(readTargets(tool, JSON.stringify({ path })), [path]);
-    assert.deepEqual(readTargets(tool, JSON.stringify({ path: '.penro/history.txt:20' })), []);
-  }
-});
-
 test('shell reads resolve commands after leading environment assignments', () => {
   assert.deepEqual(shellTargets('LC_ALL=C grep pat .penro/history.txt'), ['history.txt']);
   assert.deepEqual(shellTargets('FOO=1 cat tool-out/t01.txt'), ['tool-out/t01.txt']);

@@ -39,3 +39,40 @@ export const tool = {
     'Find current complete groups with action="find" and queries (1–8 literals; omit changes). Replace disjoint completed ranges with action="replace" and changes (compact effective-state text, or null to delete; omit queries). Omit end_id for one group. To fold non-adjacent summaries, pass text: null on the earlier summary and reconciled text on the later span in the same call. Originals indexed in <=2K-token spans in history.txt via <penro_directory>. Call alone; success leaves a receipt.',
   schema: schema(),
 };
+
+const ALLOWED_TOOL_KEYS = new Set(['action', 'queries', 'changes']);
+
+/** Validate shared `penro_context` envelope & mutually exclusive fields across host adapters. */
+export function validatePenroContextArgs(args: unknown): 'find' | 'replace' {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    throw Error('Invalid penro_context arguments: expected an object with action ("find" or "replace").');
+  }
+  const record = args as Record<string, unknown>;
+  const unexpected = Object.keys(record).filter((key) => !ALLOWED_TOOL_KEYS.has(key));
+  if (unexpected.length) {
+    const shown = unexpected
+      .slice(0, 3)
+      .map((key) => JSON.stringify(key.length > 48 ? key.slice(0, 48) + '...' : key));
+    const more = unexpected.length > 3 ? `, +${unexpected.length - 3} more` : '';
+    throw Error(
+      `Invalid penro_context arguments: unexpected field(s) ${shown.join(', ')}${more} (allowed: action, queries, changes).`,
+    );
+  }
+  if (record.action === 'find') {
+    if (record.changes !== undefined) {
+      throw Error(
+        'Invalid penro_context arguments: omit "changes" when action is "find" (pass only action and queries).',
+      );
+    }
+    return 'find';
+  }
+  if (record.action === 'replace') {
+    if (record.queries !== undefined) {
+      throw Error(
+        'Invalid penro_context arguments: omit "queries" when action is "replace" (pass only action and changes).',
+      );
+    }
+    return 'replace';
+  }
+  throw Error('Invalid penro_context action: expected "find" or "replace".');
+}

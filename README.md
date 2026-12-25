@@ -16,7 +16,7 @@ Penro Loop requires two host capabilities to deliver its verified economics and 
 | Tier, host class & representative hosts | Status | How to use | Requirements & trade-offs | How to exit |
 | --- | --- | --- | --- | --- |
 | **Tier 1 · Native extension (Pi)**<br>Open-hook coding harness (`pi-coding-agent`) | **Available** | `pi install git:github.com/muzhi-xie/penro-loop` and run `/reload`. | Private local archive per session; zero proxy overhead, full KV-cache alignment, and exact provider `usage`. | Disable or uninstall at any time—Pi keeps its append-only log and disk archives remain plain readable files. Mid-session **freeze mode** (keep existing summaries, pass new turns through untouched) is **in progress**. |
-| **Tier 1 · Native extension (Oh My Pi)** | **Available in this fork** | `omp plugin install github:xiongyang/penro-loop` and restart OMP. | Per-request projection, local archives and per-response usage. OMP retains control of native compaction. | `omp plugin uninstall penro-loop` and restart. OMP keeps its transcript; Penro archives remain on disk. |
+| **Tier 1 · Native extension (Oh My Pi)** | **Preview** | Link the OMP checkout as described below and restart OMP. | Local archives, request-time summaries and per-response usage. OMP retains control of native compaction. | `omp plugin uninstall penro-loop` and restart. OMP keeps the transcript; Penro archives remain on disk. |
 | **Tier 1 · Native extension (DeepSeek Harness)**<br>Open-hook Cordis harness (`@deepseek-ai/dsh` `>=0.3.0-rc.4`) | **Available (beta)** | `dsh plugin add penro-loop` (or add `https://github.com/muzhi-xie/penro-loop` in DSH Web UI **Plugins → Discover**). | Native Cordis bundle (`penro-loop`) using DSH’s own `surfaceOp` replacement log, `agent/pre-step`, `tools/post-execute`, `/penro` commands, and live Web UI footer status bar; zero proxy overhead and zero runtime host dependencies. | **Native freeze & uninstall**: run `/penro freeze` (or click **Freeze** in the Web UI bar) to keep existing summaries active while passing new turns through untouched, or `dsh plugin remove penro-loop` at any time—existing DSH surface summaries stay valid and raw logs remain append-only. |
 | **Tier 1 · Native extension (other open-hook hosts)**<br>Hosts with native pre-request message & usage hooks (e.g. OpenCode) | **In progress** | Native adapters built on `penro-loop/spi` (no proxy needed). | Uses each host’s native lifecycle hooks with zero protocol translation overhead. | Native disable/uninstall returns to host append-only logs; mid-session **freeze mode** planned alongside each adapter. |
 | **Tier 1 · Custom agent / SPI**<br>Any custom agent loop or SDK via `penro-loop/spi` | **Available** | Call `sync()` / `renderMessages()` before each provider request and `recordUsage()` after each response. | Host maintains stable message IDs, ordered history, and per-response `usage` reporting. | **Native freeze supported**: stop emitting notices and `replace` calls while keeping existing rendered summaries; remove SPI calls to return to raw history. |
@@ -25,21 +25,13 @@ Penro Loop requires two host capabilities to deliver its verified economics and 
 
 ## Use with Oh My Pi (OMP)
 
-```sh
-omp plugin install github:xiongyang/penro-loop
-```
+In a checkout containing the OMP adapter, run `npm ci` and `omp plugin link .`, then restart OMP. Run `/penro status` to inspect usage, `/penro panel on` or `/penro panel off` to toggle the dashboard, and `/penro preset experimental` to switch presets. Avoid running another history-rewriting extension in the same session.
 
-Restart OMP and run `/penro status`. Use `/penro panel on` for the dashboard, `/penro panel off` to hide it, or `/penro preset experimental` to change the policy. The adapter targets OMP 19.8.11–19.8.13. For local development, run `npm ci` in the checkout and `omp plugin link .` instead of installing from GitHub.
+The model uses `penro_context` to find completed groups and calls `replace` alone to condense them. The next request carries a summary and receipt. As on Pi and DSH, omit fields for the other action. Cursor Direct and sessions without tool access can replay existing summaries but cannot make new edits. OMP's native compaction can still run.
 
-The model uses `penro_context` to find completed groups and calls `replace` **alone** to condense them. The next request carries a summary and receipt instead of the old messages. OMP keeps the original conversation; its own compaction can still run. Avoid enabling a second history-rewriting extension in the same session.
+Penro follows the selected branch on rewind and restart. Forks replay only edits whose sources were retained. Temporary steering, `/aside`, `/btw`, excluded messages and nested tool results are not added to the main archive. Explicit handbacks are regular messages.
 
-Penro follows the selected branch on rewind, restart and fork. A new fork rebuilds its recovery links in the child's archive. `/clear` starts a fresh context without deleting the archive. Live steering, temporary instructions, excluded messages and side requests (`/btw`, `/aside`) are not archived as main conversation history. Only explicit handbacks enter it.
-
-Side turns and advisors keep their own tool results. Nested calls such as an `eval` cell reading `data.json:raw` receive the original result, not a Penro preview. Exporting a request or projecting a prefix for native compaction does not advance Penro’s policy.
-
-Cursor Direct and sessions without `penro_context` still see existing summaries but cannot create new ones. Penro uses OMP's model-specific compaction threshold when enabled, otherwise OMP's default budget.
-
-Penro writes a separate archive under the active OMP agent directory (normally `~/.omp/agent/.penro/<session-id>/`), even when OMP transcript persistence is off. It can contain sensitive prompts and tool results. Read the indexed lines in `history.txt` to recover evidence. Uninstalling does not erase these files.
+Each OMP session has a private archive under the active agent directory (normally `~/.omp/agent/.penro/<session-id>/`), even with transcript persistence off. Use `history.txt` to recover originals. Forks can copy verified tool outputs; older or missing attachments may still point at the parent. `/clear`, rewind and uninstall do not erase archived prompts, abandoned branches or tool output. Treat the directory as sensitive.
 
 ## Use with Pi
 
@@ -64,6 +56,13 @@ Use `/penro status` to inspect the active preset, usage and compactions. When a 
 | Summary corrections | Mainline in-place replacement | Mainline in-place replacement | Tail append (`correction: true`) or explicit non-shrinking `override: true` |
 
 Switch with `/penro preset paper-v1`, `/penro preset latest`, or `/penro preset experimental`. Switching resets learned policy estimates and retains the active history and usage totals. For startup, an explicit `preset` takes precedence over `PENRO_PRESET`. Both accept `latest`, `vnext` (alias of `latest`), `paper-v1`, or `experimental`. To install the frozen paper release directly, use `pi install git:github.com/muzhi-xie/penro-loop@v1.0-paper`.
+
+Use `/penro settings` or click Penro in Starline. **Preset** switches the active policy just like
+`/penro preset`. Under **Footer**, **Show preset** only controls whether its name appears.
+Choose individual fields and separator spacing. Missing peak and cache data show as — in custom layouts.
+Footer changes apply immediately and persist in `penro-loop.json` in the Pi agent directory.
+Penro and active notices stay visible. The detailed panel is independent. **Restore footer defaults**
+returns to the original layout. The menu uses Starline when available or Pi's native selector.
 
 ## Use with DeepSeek Harness (`dsh`)
 
@@ -102,8 +101,6 @@ loop.recordUsage(reply.usage);
 ```
 
 Keep one writer per private session directory. Supply stable IDs and the full ordered history on every request. Report total input including cached tokens and output once per response, before executing tools. Use `find`, `replace` and `recover` for inspection, edits and retrieval. See the [host interface](src/spi.ts) and [security boundaries](SECURITY.md).
-
-For a branching host, use `appliedEdit(messageId)` to resolve a completed edit and `checkout(commit, rewind)` before syncing its transcript. Set `rewind` when the transcript moved even if the edit did not. `preview(messages, commit)` renders without adopting a version or writing history. `sources(id, commit)` reads the saved revision; omit `commit` for live sources. Pass the child’s allowed `messages` with unique, nonempty IDs to `fork` when the host has excluded or rewritten earlier content.
 
 ### Reporting reads on latest and experimental
 

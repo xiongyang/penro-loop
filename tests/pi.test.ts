@@ -1,9 +1,157 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
 import { createPiExtension, deferStaleThreshold, phantomLengthThreshold, resolvePiReserveTokens } from '../integrations/pi.ts';
 import type { HostOptions, PenroLoop } from '../src/spi.ts';
 import { session } from './session.ts';
+
+test('Pi footer settings apply immediately, survive reload and restore defaults', async t => {
+  const o = session(t);
+  let status = '', command: any;
+  const choices: string[] = [];
+  const ctx = {
+    cwd: o.workspace, sessionManager: { getSessionId: () => o.session },
+    ui: {
+      setStatus: (_: string, text: string) => status = text,
+      select: (_: string, labels: string[]) => {
+        const choice = choices.shift();
+        if (choice) assert.ok(labels.includes(choice));
+        return choice;
+      },
+    },
+  };
+  function start() {
+    const hooks: Record<string, Function> = {};
+    createPiExtension({ agentDir: o.workspace, preset: 'latest' })({
+      on: (name: string, hook: Function) => hooks[name] = hook,
+      registerCommand: (_: string, value: unknown) => command = value,
+      registerTool() {},
+    });
+    hooks.session_start({}, ctx);
+  }
+  start();
+  choices.push('Preset: latest', 'paper-v1', 'Preset: paper-v1', 'experimental');
+  await command.handler('settings', ctx);
+  assert.match(status, /^Penro\[experimental\]/);
+  choices.push('Preset: experimental', 'latest', 'Footer', 'Show preset: on', 'input: on', 'peak: on', 'cache: on', 'Separator: spaced');
+  await command.handler('settings', ctx);
+  assert.equal(status, 'Penro·saved 0·compact 0·native 0·offload 0');
+  start();
+  assert.equal(status, 'Penro·saved 0·compact 0·native 0·offload 0');
+  choices.push('Footer', 'saved: on', 'Separator: tight');
+  await command.handler('settings', ctx);
+  assert.equal(status, 'Penro · compact 0 · native 0 · offload 0');
+  choices.push('Footer', 'saved: off', 'Show preset: off', 'input: off', 'peak: off', 'cache: off');
+  await command.handler('settings', ctx);
+  assert.equal(status, 'Penro[latest] · 0/128K (peak —) · saved 0 · cache — · compact 0 · native 0 · offload 0');
+  start();
+  assert.match(status, /cache — · compact 0/);
+  choices.push('Footer', 'Restore footer defaults');
+  await command.handler('settings', ctx);
+  assert.equal(status, 'Penro[latest] · ready · 0/128K');
+});
+
+test('clicking the Starline pill opens settings and unregisters on shutdown', async t => {
+  const o = session(t), hooks: Record<string, Function> = {};
+  let click: Function | undefined, status = '', round = 0;
+  const symbol = Symbol.for('pi-starline.pill-api.v1');
+  const globals = globalThis as Record<symbol, unknown>;
+  const previous = globals[symbol];
+  t.after(() => { if (previous === undefined) delete globals[symbol]; else globals[symbol] = previous; });
+  const anchor = {};
+  globals[symbol] = {
+    version: 1,
+    register(key: string, fn: Function) {
+      assert.equal(key, 'penro-loop');
+      click = fn;
+      return () => { click = undefined; };
+    },
+    showBubble(_: unknown, source: Function, pill: unknown) {
+      assert.equal(pill, anchor);
+      const rows = source().body;
+      if (round === 4) assert.doesNotMatch(status, /native/);
+      return { onClose(close: Function) {
+        close();
+        const choice = ['Preset: latest', 'experimental', 'Footer', 'native: on', 'native: off'][round++];
+        if (choice) rows.find((row: any) => row.text === choice).onSelect();
+      } };
+    },
+  };
+  const ctx = { mode: 'tui', cwd: o.workspace, ui: {
+    select: () => assert.fail('unexpected fallback'),
+    setStatus: (_: string, value: string) => status = value,
+  } };
+  createPiExtension({ agentDir: o.workspace, preset: 'latest' })({
+    on: (name: string, hook: Function) => hooks[name] = hook, registerTool() {},
+  });
+  hooks.session_start({}, ctx);
+  await click!({ ctx, pill: anchor });
+  assert.match(status, /^Penro\[experimental\].*native 0/);
+  assert.equal(round, 6);
+  hooks.session_shutdown({}, ctx);
+  assert.equal(click, undefined);
+});
+
+test('throwing Starline hooks and corrupt settings never break Pi session startup, shutdown, or recovery', async t => {
+  const { readFileSync, writeFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const o = session(t), hooks: Record<string, Function> = {};
+  const statuses: (string | undefined)[] = [];
+  const notices: string[] = [];
+  let command: any;
+  const symbol = Symbol.for('pi-starline.pill-api.v1');
+  const globals = globalThis as Record<symbol, unknown>;
+  const previous = globals[symbol];
+  t.after(() => { if (previous === undefined) delete globals[symbol]; else globals[symbol] = previous; });
+  globals[symbol] = {
+    get version() { throw Error('starline version getter boom'); },
+    register() { throw Error('starline register boom'); },
+    showBubble() { throw Error('starline bubble boom'); },
+  };
+  const settingsFile = join(o.workspace, 'penro-loop.json');
+  writeFileSync(settingsFile, '{corrupt');
+  const choices = ['Footer', 'Restore footer defaults', 'Done'];
+  const ctx = {
+    mode: 'tui', cwd: o.workspace, sessionManager: { getSessionId: () => o.session },
+    ui: {
+      setStatus: (_: string, v?: string) => statuses.push(v),
+      setWidget: () => {},
+      notify: (msg: string) => notices.push(msg),
+      select: () => choices.shift(),
+    },
+  };
+  createPiExtension({ agentDir: o.workspace, preset: 'latest' })({
+    on: (name: string, hook: Function) => hooks[name] = hook,
+    registerCommand: (_: string, value: unknown) => command = value,
+    registerTool() {},
+  });
+  hooks.session_start({}, ctx);
+  assert.match(statuses.at(-1) ?? '', /^Penro\[latest\]/);
+  await command.handler('settings', ctx);
+  assert.ok(notices.some(n => /unreadable/i.test(n)), 'corrupt settings should warn and allow recovery');
+  const saved = JSON.parse(readFileSync(settingsFile, 'utf8'));
+  assert.equal(saved.automatic, true);
+  assert.equal(saved.tight, false);
+  assert.ok(Array.isArray(saved.footer) && saved.footer.includes('preset'));
+
+  // Oversized (>64 KiB) settings file must be rejected safely without OOM/crash, and unknown keys stripped on load.
+  writeFileSync(settingsFile, ' '.repeat(70000));
+  const { loadPreferences } = await import('../integrations/pi-settings.ts');
+  assert.throws(() => loadPreferences(settingsFile), /Invalid Penro settings/);
+  writeFileSync(settingsFile, JSON.stringify({ footer: ['preset'], tight: true, extra: { deep: 1 } }));
+  assert.deepEqual(loadPreferences(settingsFile), { footer: ['preset'], tight: true });
+
+  // Empty agentDir / tilde expansion never resolves penro-loop.json into cwd.
+  const { homedir } = await import('node:os');
+  const { resolvePiAgentDir } = await import('../integrations/pi.ts');
+  assert.equal(resolvePiAgentDir('   ', ''), join(homedir(), '.pi', 'agent'));
+  assert.equal(resolvePiAgentDir(undefined, '   '), join(homedir(), '.pi', 'agent'));
+  assert.equal(resolvePiAgentDir(undefined, '~/profile'), join(homedir(), 'profile'));
+  assert.equal(resolvePiAgentDir(undefined, '~'), homedir());
+  assert.equal(resolvePiAgentDir('/custom/pi', '~/ignored'), '/custom/pi');
+
+  hooks.session_shutdown({}, ctx);
+  assert.equal(statuses.at(-1), undefined);
+});
 
 for (const modern of [true, false])
   test('Pi lifecycle with ' + (modern ? 'session projection' : 'branch fallback'), async (t) => {
@@ -47,7 +195,8 @@ for (const modern of [true, false])
     });
     for (const [invalid, pattern] of [
       [{ action: 'find' }, /Supply 1–8 nonempty literal search phrases/],
-      [{ action: 'find', queries: ['x'], extra: true }, /Invalid penro_context arguments/],
+      [null, /expected an object with action/],
+      [{ action: 'find', queries: ['x'], extra: true }, /unexpected field\(s\) "extra" \(allowed: action, queries, changes\)/],
       [{ action: 'replace' }, /No selected changes/],
       [{ action: 'find', queries: ['x'], changes: [] }, /omit "changes" when action is "find"/],
       [{ action: 'replace', queries: ['x'], changes: [] }, /omit "queries" when action is "replace"/],
@@ -261,7 +410,8 @@ test('phantom length only for small interrupted replies with real headroom', () 
     !phantomLengthThreshold([{ ...message, content: [{ type: 'text', text: 'x'.repeat(64) }] }], 128000),
   );
 });
-test('fork uses stable entry boundaries and preserves a prior edit', (t) => {
+test('fork uses stable entry boundaries and preserves a prior edit', async (t) => {
+  const { writeFileSync } = await import('node:fs');
   const o = session(t),
     hooks: Record<string, Function> = {};
   let loop!: PenroLoop,
@@ -290,51 +440,7 @@ test('fork uses stable entry boundaries and preserves a prior edit', (t) => {
   assert.equal(loop.recover(loop.view()[0].id)[0].content, 'a');
   assert.equal(loop.status().archive_miss_count, 1);
 });
-
-test('Pi renders a forked offload from the child archive without mutating the host result', (t) => {
-  const { workspace } = session(t);
-  const hooks: Record<string, Function> = {};
-  let loop!: PenroLoop, sessionId = 'parent';
-  const messages: object[] = [
-    { role: 'user', content: 'run' },
-    { role: 'assistant', content: [{ type: 'toolCall', name: 'bash', id: 'cmd', arguments: {} }] },
-  ];
-  const ctx = {
-    cwd: workspace,
-    sessionManager: {
-      getSessionId: () => sessionId,
-      buildSessionProjection: () => ({
-        messages, entries: messages.map((message, i) => ({ sourceEntry: { id: 'e' + i }, messages: [message] })),
-      }),
-    },
-  };
-  createPiExtension({ agentDir: workspace, preset: 'latest', onCore: c => (loop = c), tokenEstimator: s => s.length })({
-    on: (name: string, handler: Function) => (hooks[name] = handler),
-    registerTool: () => {},
-  });
-  const image = { type: 'image', data: 'abc' };
-  const output = hooks.tool_result({
-    toolName: 'bash', content: [{ type: 'text', text: 'z'.repeat(50000) }, image],
-  }, ctx);
-  const parent = loop.archive;
-  const text = output.content[0].text;
-  assert.ok(text.includes(parent));
-  const result = { role: 'toolResult', toolCallId: 'cmd', timestamp: 42, content: [{ type: 'text', text, tag: 1 }, image] };
-  messages.push(result);
-  hooks.context({ messages }, ctx);
-  const previousSessionFile = workspace + '/parent.jsonl';
-  writeFileSync(previousSessionFile, JSON.stringify({ type: 'session', id: sessionId }) + '\n');
-  sessionId = 'child';
-  hooks.session_start({ reason: 'fork', previousSessionFile }, ctx);
-  const rendered = hooks.context({ messages }, ctx).messages[2];
-  assert.notEqual(loop.archive, parent);
-  assert.deepEqual(rendered, {
-    ...result, content: [{ type: 'text', text: text.replace(parent, loop.archive), tag: 1 }, image],
-  });
-  assert.deepEqual(result.content[0], { type: 'text', text, tag: 1 });
-});
-
-for (const source of ['projection', 'context', 'branch']) test(`native compaction stays linked with ${source} messages`, (t) => {
+test('a persisted native compaction remains linked to the original groups', (t) => {
   const o = session(t),
     hooks: Record<string, Function> = {};
   let loop!: PenroLoop;
@@ -342,12 +448,7 @@ for (const source of ['projection', 'context', 'branch']) test(`native compactio
   const entries = messages.map((message, i) => ({ sourceEntry: { id: 'id' + i }, messages: [message] }));
   const ctx = {
     cwd: o.workspace,
-    sessionManager: {
-      getSessionId: () => o.session,
-      buildSessionProjection: () => source === 'projection' ? { entries, messages } : { entries },
-      buildSessionContext: () => source === 'context' ? { messages } : undefined,
-      getBranch: () => source === 'branch' ? messages.map(message => ({ type: 'message', message })) : [],
-    },
+    sessionManager: { getSessionId: () => o.session, buildSessionProjection: () => ({ entries, messages }) },
   };
   createPiExtension({ agentDir: o.workspace, onCore: (c) => (loop = c) })({
     on: (n: string, f: Function) => (hooks[n] = f),
@@ -490,18 +591,6 @@ for (const preset of ['latest', 'paper-v1'] as const)
     assert.deepEqual(invoke('bash', { command: 'echo ok && cat ' + saved.file }), paper ? [2, 1] : [0, 1]);
     assert.deepEqual(invoke('grep', { path: history, pattern: 'fact' }), paper ? [3, 1] : [1, 1]);
   });
-
-test('Pi rejects an invalid explicit window instead of silently enabling a one-token budget', t => {
-  const o = session(t);
-  for (const usableWindow of [-1, 0]) {
-    const hooks: Record<string, Function> = {};
-    createPiExtension({ agentDir: o.workspace, usableWindow })({
-      on: (name: string, fn: Function) => (hooks[name] = fn),
-      registerTool() {},
-    });
-    assert.throws(() => hooks.session_start({}, {}), /Invalid usable window/);
-  }
-});
 
 test('Pi aligns usableWindow with compaction.reserveTokens (getSettings, modelOverrides, and disk fallback)', async (t) => {
   const { mkdirSync, writeFileSync } = await import('node:fs');

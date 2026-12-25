@@ -97,7 +97,7 @@ jobs:
             FINAL_VER="$PKG_VER"
           else
             # Preview publishes always stamp a unique prerelease version so retries never collide and never touch latest.
-            FINAL_VER="${CORE_VER}-ai.${RUN_NUMBER}.${RUN_ATTEMPT}.${GITHUB_SHA:0:7}"
+            FINAL_VER="${CORE_VER}-ai.${RUN_NUMBER}.${RUN_ATTEMPT}.g${GITHUB_SHA:0:7}"
             npm version "$FINAL_VER" --no-git-tag-version
           fi
 

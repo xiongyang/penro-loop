@@ -92,7 +92,7 @@ async function host(t: TestContext) {
     fire('assistant_message', { message });
     fire('message_end', { message: structuredClone(message) });
     const result = await execute('edit', args);
-    const receipt = { role: 'toolResult', toolCallId: 'edit', toolName: tool.name, content: result.content };
+    const receipt = { role: 'toolResult', toolCallId: 'edit', toolName: tool.name, content: result.content, details: result.details };
     branch.push({ type: 'message', id: 'result' + sequence, message: receipt });
     await fire('turn_end', { message, toolResults: [receipt] });
   }
@@ -119,34 +119,22 @@ test('OMP applies a solo replacement and counts the assistant usage once across 
   assert.match((await view())[1].content, /<penro_summary[^>]*>.*condensed facts/s);
 });
 
-test('OMP dispatches only the selected Codex action when both arrays are populated', async t => {
-  const { ctx, lookup, replace, view } = await host(t);
-  ctx.model.api = 'openai-codex-responses';
-  const before = await view();
-  const id = await lookup();
-  const flags = { correction: false, override: false };
-  assert.equal(await lookup({ changes: [{ start_id: id, end_id: id, text: null, ...flags }] }), id);
-  assert.deepEqual(await view(), before);
-  await replace(false, flags, { queries: ['facts'] });
-  assert.match((await view())[1].content, /<penro_summary[^>]*>.*condensed facts/s);
-});
-
-test('OMP Codex still rejects enabled experimental flags on latest', async t => {
-  const { ctx, replace, view } = await host(t);
-  ctx.model.api = 'openai-codex-responses';
-  const before = await view();
-  await assert.rejects(replace(false, { correction: true, override: false }), /Invalid range/);
-  assert.deepEqual(await view(), before);
-});
-
-test('OMP preserves strict validation outside Codex even for empty arrays and false flags', async t => {
-  const { lookup, execute, replace, view } = await host(t);
-  const before = await view();
-  await assert.rejects(lookup({ changes: [] }), /omit "changes"/);
-  await assert.rejects(execute('edit', { action: 'replace', queries: [], changes: [] }), /omit "queries"/);
-  await assert.rejects(replace(false, { correction: false, override: false }), /Invalid range/);
-  assert.deepEqual(await view(), before);
-});
+for (const api of ['openai-codex-responses', 'openai-responses', 'anthropic-messages']) {
+  test(`OMP uses the shared validator on ${api} without silently discarding inactive fields`, async t => {
+    const { ctx, lookup, execute, replace, view } = await host(t);
+    ctx.model.api = api;
+    const before = await view();
+    const start_id = await lookup();
+    const changes = [{ start_id, text: 'wrong action' }];
+    for (const extra of [[], changes]) await assert.rejects(lookup({ changes: extra }), /omit "changes"/);
+    for (const queries of [[], ['facts']]) {
+      await assert.rejects(execute('edit', { action: 'replace', queries, changes }), /omit "queries"/);
+    }
+    await assert.rejects(lookup({ unused: true }), /unexpected field.*unused/);
+    await assert.rejects(replace(false, { correction: false, override: false }), /Invalid range/);
+    assert.deepEqual(await view(), before);
+  });
+}
 
 test('OMP native compaction preserves provider replay data and the identical retained row', async t => {
   const { replace, view, fire, branch } = await host(t);
@@ -657,6 +645,64 @@ test('OMP invalidates the last projection on an in-place result rewrite or a sam
   sm.getModelBranchView = () => alternate;
   branch.splice(0, branch.length, ...alternate);
   assert.match((await view())[1].content, /condensed facts/);
+  await fire('session_tree');
+  const restored = await view();
+  assert.match(restored[1].content, /condensed facts/);
+  assert.doesNotMatch(JSON.stringify(restored), /"toolCall"|"toolResult"/);
+});
+
+test('OMP can reopen the previous edit after making a different edit on a sibling branch', async t => {
+  const { branch, open, fire, replace, view, archive } = await host(t);
+  await replace();
+  const first = await view();
+  const old = branch.splice(-2);
+  await fire('session_tree');
+  await replace(false, { text: 'sibling-only' });
+  const second = await view();
+  assert.match(second[1].content, /sibling-only/);
+  const sibling = branch.splice(-2, 2, ...old);
+  open();
+  await fire('session_start');
+  assert.deepEqual(await view(), first);
+  const journal = archive();
+  branch.splice(-2, 2, ...sibling);
+  assert.deepEqual(await view(), second);
+  assert.equal(archive(), journal);
+  await fire('session_tree');
+  assert.deepEqual(await view(), second);
+});
+
+test('OMP replays folds with child-local IDs on filtered forks and their descendants', async t => {
+  const { branch, open, header, fire, replace, view, lookup, ctx } = await host(t);
+  await replace();
+  const start_id = await lookup({ queries: ['condensed facts'] });
+  await replace(false, { start_id, text: 'folded again' });
+  const hidden = branch[0];
+  assert.ok('message' in hidden);
+  hidden.message = { ...hidden.message, excludeFromContext: true };
+  for (const id of ['child', 'descendant']) {
+    Object.assign(header, { id, parentSession: header.id, forkTrigger: 'fork' });
+    open();
+    await fire('session_start');
+    const messages = await view();
+    assert.match(messages[0].content, /folded again/);
+    assert.ok(messages[0].content.includes(join(ctx.cwd, '.penro', id, 'history.txt')));
+    assert.doesNotMatch(JSON.stringify(messages), /condensed facts|"toolCallId":"edit"/);
+  }
+});
+
+test('OMP never imports a fold if one of its source revisions was removed', async t => {
+  const { branch, header, archive, fire, replace, view, lookup } = await host(t);
+  await replace(false, { text: 'secret original summary' });
+  const start_id = await lookup({ queries: ['secret original summary'] });
+  await replace(false, { start_id, text: 'secret folded summary' });
+  const row = branch[1];
+  assert.ok('message' in row);
+  row.message = { ...row.message, content: 'different revision' };
+  Object.assign(header, { id: 'filtered', parentSession: header.id, forkTrigger: 'fork' });
+  await fire('session_start');
+  assert.doesNotMatch(archive(), /secret/);
+  assert.doesNotMatch(JSON.stringify(await view()), /secret|penro_receipt/);
 });
 
 test('OMP long-session sync and request projections stay within the scenario latency budget', async t => {

@@ -15,47 +15,13 @@ import {
   type State,
 } from './messages.ts';
 import { Storage } from './storage.ts';
-import { forkState, historyIndex, readPoint, type HistoryPoint } from './history.ts';
-import { movedPreview } from './fork-archive.ts';
+import { readPoint, retainedState, type HistoryPoint } from './history.ts';
 
 export interface Change {
   start_id: string;
   end_id: string;
   replacement_file?: string | null;
   replacement_markdown?: string;
-  correctionTarget?: string;
-}
-
-function resultText({ role, content }: Message): string | undefined {
-  if (role !== 'toolResult') return;
-  if (typeof content === 'string') return content;
-  const first = content[0];
-  if (first?.type === 'text' && typeof first.text === 'string') return first.text;
-}
-
-function matchHost(state: State, input: readonly Message[], directory: string) {
-  const known = new Map<string, string>();
-  const previews = state.origin ? new Map<string, string>() : undefined;
-  for (const node of Object.values(state.nodes)) {
-    if (!node.messages) continue;
-    known.set(JSON.stringify(node.messages), node.id);
-    // Hosts replay the original paths even after a fork has copied the evidence.
-    if (!previews) continue;
-    for (const message of node.messages) {
-      const text = resultText(message);
-      if (text) previews.set(message.id, text);
-    }
-  }
-  const records = !previews?.size ? input : input.map((message) => {
-    const retained = previews.get(message.id);
-    if (!retained) return message;
-    const text = resultText(message);
-    if (!text || !movedPreview(text, retained, directory)) return message;
-    const { content } = message;
-    return { ...message, content: typeof content === 'string' ? retained
-      : content.with(0, { ...content[0], text: retained }) };
-  });
-  return { known, records };
 }
 
 export class Runtime {
@@ -64,64 +30,19 @@ export class Runtime {
     return `x${String(this.state.nextId + offset).padStart(6, '0')}`;
   }
   private state: State;
-  private alternate?: { saved: State; live?: State };
-  private readonly index = historyIndex();
   private readonly workspace: string;
 
   constructor(session: string, directory: string, workspace: string) {
-    this.storage = new Storage(directory, this.index);
+    this.storage = new Storage(directory);
     this.state = this.storage.load(session);
     this.workspace = workspace;
   }
 
-  appliedEdit(messageId: string): { commit: string; call: string } | undefined {
-    const edit = this.index.applied.get(messageId);
-    return edit && { commit: edit.commit, call: edit.call };
-  }
-
-  private head(commit: string | undefined, exact = false): State {
-    if (!exact && commit === this.state.commit) return this.state;
-    if (!this.alternate || this.alternate.saved.commit !== commit) {
-      const saved = commit ? this.storage.readVersion(commit) : this.storage.load(this.state.session, { commit });
-      this.alternate = { saved };
-    }
-    const { saved } = this.alternate;
-    if (exact || !commit) return saved;
-    return this.alternate.live ??= this.storage.withOriginals({ ...saved, nodes: { ...saved.nodes } });
-  }
-
-  receiptsAt(commit: string | undefined): Readonly<Record<string, string>> {
-    if (!commit) return {};
-    return { ...(commit === this.state.commit ? this.state : this.head(commit, true)).receipts };
-  }
-
-  /** Move the edit head without rewinding the session's originals or ID allocator. */
-  checkout(commit: string | undefined): boolean {
-    if (this.state.commit === commit) return false;
-    this.storage.activate(commit);
-    this.state = this.storage.load(this.state.session);
-    this.alternate = undefined;
-    return true;
-  }
-
-  /** Simulate checkout and sync without publishing a head, originals, or ID allocations. */
-  preview(messages: Message[], commit: string | undefined): Node[] {
-    const state = this.head(commit);
-    return this.synchronize({ ...state, nodes: { ...state.nodes } }, messages);
-  }
-
   /** Host supplies its current messages, with stable message identities. */
   sync(messages: Message[]): Node[] {
-    if (this.alternate?.saved.commit) this.alternate.live = undefined;
-    else this.alternate = undefined;
-    return this.synchronize(this.state, messages);
-  }
-
-  private hostGroups(state: State, input: readonly Message[]) {
-    const { known, records } = matchHost(state, input, this.storage.directory);
-    const excluded = new Set(state.origin?.excludedParts ?? []);
+    const excluded = new Set(this.state.origin?.excludedParts ?? []);
     const pendingExcluded = new Set<string>();
-    const messages = records.flatMap(messageSlices).filter((message) => {
+    messages = messages.flatMap(messageSlices).filter((message) => {
       const call = message.calls?.[0];
       if (call) {
         if (excluded.has(messageIdentity(message))) {
@@ -132,65 +53,81 @@ export class Runtime {
       }
       return !(message.resultFor && pendingExcluded.delete(message.resultFor));
     });
+    const known = new Map(
+      Object.values(this.state.nodes)
+        .filter((node) => node.messages)
+        .map((node) => [JSON.stringify(node.messages), node.id]),
+    );
+    const hidden = new Set(
+      this.view()
+        .filter((node) => node.text !== undefined)
+        .flatMap((node) => sourceMessages(this.state, node.id).map(messageIdentity)),
+    );
+    this.state.edits
+      .filter((edit) => edit.replacement === null)
+      .forEach((edit) => {
+        edit.sources.forEach((id) =>
+          sourceMessages(this.state, id).forEach((message) => hidden.add(messageIdentity(message))),
+        );
+      });
+    const hiddenGroups = new Map(
+      Object.values(this.state.nodes)
+        .filter((node) => node.messages?.every((message) => hidden.has(messageIdentity(message))))
+        .map((node) => [JSON.stringify(node.messages!.map(messageIdentity)), node.id]),
+    );
+    const base: string[] = [];
+    const added: Node[] = [];
     const covered = new Set(
       messages
         .filter((m) => m.replacement)
-        .flatMap((m) => sourceMessages(state, m.replacement!).map(messageIdentity)),
+        .flatMap((m) => sourceMessages(this.state, m.replacement!).map(messageIdentity)),
     );
-    const groups = groupMessages(
-      messages.filter((m) => m.replacement || !covered.has(messageIdentity(m))),
-      new Set(Object.keys(state.receipts ?? {})),
-    );
-    return { groups, known };
-  }
-
-  private synchronize(state: State, input: Message[]): Node[] {
-    const { groups, known } = this.hostGroups(state, input);
-    // Only the selected edits identify hidden revisions; another branch may have the same host IDs.
-    const hidden = new Map<string, string>();
-    for (const edit of state.edits) {
-      if (edit.insertAfter) continue;
-      for (const id of edit.sources) {
-        const group = state.nodes[id].messages;
-        if (group) hidden.set(JSON.stringify(group.map(messageIdentity)), id);
-      }
-    }
-    const base: string[] = [];
-    const added: Node[] = [];
-    let pending: Map<string, Node> | undefined;
-    for (const group of groups) {
+    for (const group of groupMessages(
+      messages.flatMap(messageSlices).filter((m) => m.replacement || !covered.has(messageIdentity(m))),
+      new Set(Object.keys(this.state.receipts ?? {})),
+    )) {
       if (group[0].replacement) {
         base.push(group[0].replacement);
         continue;
       }
-      let id = hidden.size ? hidden.get(JSON.stringify(group.map(messageIdentity))) : undefined;
-      id ??= known.get(JSON.stringify(group));
+      const key = JSON.stringify(group);
+      let id = known.get(key) ?? hiddenGroups.get(JSON.stringify(group.map(messageIdentity)));
       if (!id) {
-        if (!pending && group.length > 1) {
-          pending = new Map();
-          for (const key of state.base) {
-            const node = state.nodes[key];
-            if (!node.complete && node.messages) pending.set(node.messages[0].id, node);
-          }
+        const prefix = this.state.base
+          .map((key) => this.state.nodes[key])
+          .find(
+            (node) =>
+              node.messages &&
+              !node.complete &&
+              node.messages.length < group.length &&
+              node.messages.every((m, i) => messageIdentity(m) === messageIdentity(group[i])),
+          );
+        if (prefix) {
+          id = prefix.id;
+          this.state.nodes[id] = {
+            id,
+            messages: structuredClone(group),
+            sources: [],
+            complete: isComplete(group),
+          };
+          added.push(this.state.nodes[id]);
         }
-        const prefix = pending?.get(group[0].id);
-        id = prefix?.messages && prefix.messages.length < group.length &&
-          prefix.messages.every((m, i) => messageIdentity(m) === messageIdentity(group[i]))
-          ? prefix.id
-          : `r${String(state.nextId++).padStart(6, '0')}`;
-        state.nodes[id] = {
+      }
+      if (!id) {
+        id = `r${String(this.state.nextId++).padStart(6, '0')}`;
+        this.state.nodes[id] = {
           id,
           messages: structuredClone(group),
           sources: [],
           complete: isComplete(group),
         };
-        added.push(state.nodes[id]);
+        added.push(this.state.nodes[id]);
       }
       base.push(id);
     }
-    state.base = base;
-    if (state === this.state) this.storage.append(state, added);
-    return this.visible(state);
+    this.state.base = base;
+    this.storage.append(this.state, added);
+    return this.view();
   }
 
   /** Anchor the correction at the current tail, leaving earlier summaries byte-for-byte intact. */
@@ -200,12 +137,12 @@ export class Runtime {
     const body = `Correction to ${target}: ${text}`;
     // A hosted correction consumes only its own pending call.
     if (callId) return this.replace([
-      { start_id: tail.id, end_id: '@end', replacement_markdown: body, correctionTarget: target },
+      { start_id: tail.id, end_id: '@end', replacement_markdown: body },
     ], undefined, callId);
     if (!tail.complete) throw Error('Finish pending tools before correcting a summary');
     const candidate = structuredClone(this.state);
     const id = this.nextSummaryId(0);
-    const node: Node = { id, text: body, complete: true, sources: [], correctionTarget: target };
+    const node: Node = { id, text: body, complete: true, sources: [] };
     candidate.nodes[id] = node;
     const edit = { sources: [tail.id], replacement: id, order: candidate.nextId++, insertAfter: true };
     candidate.edits.push(edit);
@@ -326,7 +263,7 @@ export class Runtime {
             `${input} is empty. Write a nonempty summary, or use replacement_file=null to delete.`,
           );
         }
-        return { sources, text, correctionTarget: change.correctionTarget };
+        return { sources, text };
       } catch (error) {
         // Only preparation failures are known to leave the active context unchanged.
         const reason = error instanceof Error ? error.message : String(error);
@@ -349,13 +286,12 @@ export class Runtime {
     const candidate = structuredClone(this.state);
     if (omittedCall) candidate.omittedCalls = [...(candidate.omittedCalls ?? []), omittedCall];
     const summaries: Node[] = [];
-    for (const { sources, text, correctionTarget } of prepared) {
+    for (const { sources, text } of prepared) {
       const order = candidate.nextId++;
       let replacement: string | null = null;
       if (text !== null) {
         replacement = `x${String(order).padStart(6, '0')}`;
         candidate.nodes[replacement] = { id: replacement, text, sources, complete: true, hostKey };
-        if (correctionTarget) candidate.nodes[replacement].correctionTarget = correctionTarget;
         summaries.push(candidate.nodes[replacement]);
       }
       candidate.edits.push({ sources, replacement, order });
@@ -391,7 +327,6 @@ export class Runtime {
       throw error;
     }
     this.state = saved;
-    this.alternate = undefined;
   }
 
   get receipts(): Readonly<Record<string, string>> {
@@ -403,14 +338,10 @@ export class Runtime {
   }
 
   view(): Node[] {
-    return this.visible(this.state);
-  }
-
-  private visible(state: State): Node[] {
     return structuredClone(
-      currentIds(state).map((id) => {
-        const node = state.nodes[id];
-        return node.text === undefined ? node : { ...node, commit: state.commit };
+      currentIds(this.state).map((id) => {
+        const node = this.state.nodes[id];
+        return node.text === undefined ? node : { ...node, commit: this.state.commit };
       }),
     );
   }
@@ -426,8 +357,8 @@ export class Runtime {
       .map((n) => ({ id: n.id, file: `representations/${n.id}.md`, sources: [...n.sources] }));
   }
 
-  sources(id: string, commit?: string): Message[] {
-    return structuredClone(sourceMessages(commit ? this.head(commit, true) : this.state, id));
+  sources(id: string): Message[] {
+    return structuredClone(sourceMessages(this.state, id));
   }
 
   replacementFor(hostKey: string): string | undefined {
@@ -467,10 +398,34 @@ export class Runtime {
     return structuredClone(currentIds(state).map((id) => ({ ...state.nodes[id], commit: state.commit })));
   }
 
-  fork(options: { session: string; directory: string; point: HistoryPoint; messages?: readonly Message[] }): void {
-    const child = forkState(this.state, this.storage, this.index, options, (state, messages) =>
-      this.hostGroups(state, messages),
-    );
-    new Storage(options.directory).seed(child, this.storage);
+  fork(options: { session: string; directory: string; point: HistoryPoint }): void {
+    const selected = retainedState(readPoint(this.state, this.storage, options.point));
+    const retained = Object.values(selected.nodes).flatMap((node) => node.messages ?? []);
+    const sharedEnvelopes = new Set(retained.map((message) => message.id));
+    const retainedParts = new Set(retained.map(messageIdentity));
+    const excludedParts = new Set(this.state.origin?.excludedParts ?? []);
+    for (const node of Object.values(this.state.nodes))
+      for (const message of node.messages ?? []) {
+        if (
+          sharedEnvelopes.has(message.id) &&
+          message.calls?.length &&
+          !retainedParts.has(messageIdentity(message))
+        ) {
+          excludedParts.add(messageIdentity(message));
+        }
+      }
+    const child: State = {
+      ...selected,
+      session: options.session,
+      origin: {
+        directory: this.storage.directory,
+        session: this.state.session,
+        commit: selected.commit,
+        through: options.point.through,
+        excludedParts: [...excludedParts],
+      },
+    };
+    const storage = new Storage(options.directory);
+    storage.seed(child, this.storage);
   }
 }

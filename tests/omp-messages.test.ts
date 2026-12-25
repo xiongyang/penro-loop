@@ -2,8 +2,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { canonical, render } from '../integrations/omp-messages.ts';
-import type { Host } from '../integrations/pi-common.ts';
+import { canonical, render, type Host } from '../integrations/omp-messages.ts';
 import type { Message, Node } from '../src/spi.ts';
 import { session } from './session.ts';
 
@@ -198,4 +197,13 @@ test('OMP excludes orphaned successful solo edits without losing prose, failures
     assert.equal(retained.records[0].calls?.[0], 'm0:0/same');
     assert.deepEqual(render(keep, retained.originals, [raw(...retained.records)], unexpectedSource), keep);
   }
+});
+
+test('OMP matches rebuilt branch summaries despite request-only rewrite markers', () => {
+  const entry = { type: 'branch_summary', id: 'fork', fromId: 'parent', summary: 'old', timestamp: new Date(5).toISOString() };
+  const summary = { role: 'branchSummary', fromId: 'parent', summary: 'old', timestamp: 5, details: {} };
+  const { records, originals } = canonical(sdk, context([summary], [entry]), scope, {});
+  assert.equal(records[0].id, 'fork:0');
+  const other = { ...summary, fromId: 'other' };
+  assert.deepEqual(render([other, { ...summary, shakeRewriteAt: 10 }], originals, [], unexpectedSource), [other]);
 });

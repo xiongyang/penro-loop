@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ompArguments, ompToolArgs } from '../integrations/omp-compat.ts';
+import { ompArguments } from '../integrations/omp-compat.ts';
 import { PenroLoop, type Message } from '../src/spi.ts';
 import { session } from './session.ts';
 
@@ -53,19 +53,4 @@ test('OMP ranged reads and multi-file grep count archive misses and offload rere
   const fresh = loop.maybeOffloadToolOutput({ toolName: 'bash', text: 'y'.repeat(50000) })!;
   check('grep', { path: `src;!${history};!${fresh.file}:3-5`, pattern: 'needle' }, 2, 1);
   check('grep', { path: `${history}:20:40,85:100;${fresh.file}:3-5`, pattern: 'needle' }, 3, 2);
-});
-
-test('only Codex ignores inactive arrays and explicit false replacement flags', () => {
-  const api = 'openai-codex-responses';
-  const change = Object.freeze({ start_id: 'a', correction: false, override: false, extra: false });
-  const changes = Object.freeze([change, null, { correction: true, override: 0 }]);
-  const args = Object.freeze({ action: 'replace', queries: ['unused'], changes, extra: true });
-  for (const other of [undefined, 'openai-responses', 'anthropic-messages'])
-    assert.equal(ompToolArgs(other, args), args);
-  assert.deepEqual(ompToolArgs(api, args), {
-    action: 'replace', changes: [{ start_id: 'a', extra: false }, null, { correction: true, override: 0 }], extra: true,
-  });
-  assert.deepEqual(ompToolArgs(api, { ...args, action: 'find' }), { action: 'find', queries: ['unused'], extra: true });
-  for (const invalid of [{ action: 'find', changes: false }, { action: 'replace', queries: null, changes: {} },
-    { ...args, action: 'other' }]) assert.deepEqual(ompToolArgs(api, invalid), invalid);
 });

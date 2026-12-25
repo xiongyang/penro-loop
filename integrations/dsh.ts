@@ -14,7 +14,7 @@ import {
 import type { Preset } from '../src/presets.ts';
 import { summaryMessage, receiptMessage } from '../src/prompts.ts';
 import { formatHits } from '../src/lookup.ts';
-import { tool } from '../src/tool.ts';
+import { tool, validatePenroContextArgs } from '../src/tool.ts';
 import { textBlocks } from '../src/content.ts';
 
 // Only the host-owned Cordis/DSH event boundary is dynamic. Zero runtime imports of DSH packages.
@@ -1160,10 +1160,8 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         },
       },
       async execute(args: unknown, exec: Host) {
+        const actionName = validatePenroContextArgs(args);
         const input = args as Host;
-        if (!input || typeof input !== 'object' || Object.keys(input).some((k) => !['action', 'queries', 'changes'].includes(k))) {
-          throw Error('Invalid penro_context arguments');
-        }
         const session = exec?.agent?.session;
         if (!session) throw Error('penro_context requires an active DSH session');
         const state = stateFor(session, exec.agent);
@@ -1173,12 +1171,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         flushPendingSurfaceCommit(session, state);
         const before = syncSessionMessages(session, state);
 
-        if (input.action === 'find') {
-          if (input.changes !== undefined) {
-            throw Error(
-              'Invalid penro_context arguments: omit "changes" when action is "find" (pass only action and queries).',
-            );
-          }
+        if (actionName === 'find') {
           const self = before.find((n) => n.messages?.some((m) => m.calls?.includes(String(exec.callId))));
           const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(state.core.find(input.queries)) || 'No matching current groups.'}`;
           return {
@@ -1188,14 +1181,6 @@ export function createDshPlugin(defaults: DshOptions = {}) {
           };
         }
 
-        if (input.action !== 'replace') {
-          throw Error('Invalid penro_context action: expected "find" or "replace".');
-        }
-        if (input.queries !== undefined) {
-          throw Error(
-            'Invalid penro_context arguments: omit "queries" when action is "replace" (pass only action and changes).',
-          );
-        }
         if (state.frozen) {
           throw Error(
             'Penro Loop is frozen for this session. Existing summaries remain active while new messages pass through untouched. Run /penro unfreeze to resume.',

@@ -1,7 +1,13 @@
+import { createHash } from 'node:crypto';
 import { receiptMessage, summaryMessage } from '../src/prompts.ts';
 import type { Message, Node } from '../src/spi.ts';
 import { ompArguments } from './omp-compat.ts';
-import { blocks, messageKey, publicMessage, type Host } from './pi-common.ts';
+import { publicMessage } from './pi.ts';
+
+export type Host = Record<string, any>;
+export function blocks(m: Host): Host[] {
+  return Array.isArray(m.content) ? m.content : [];
+}
 
 function interrupt(m?: Host) {
   return m?.role === 'custom' && m.customType === 'interrupted-thinking';
@@ -21,7 +27,9 @@ function identity(m: Host) {
     const calls = blocks(m).filter(b => b.type === 'toolCall');
     if (calls.length) return `${m.timestamp}:calls:${JSON.stringify(calls.map(b => b.id))}`;
   }
-  return `${m.timestamp}:${m.customType ?? ''}:${messageKey(m)}`;
+  const body = m.role === 'branchSummary' ? [m.fromId, m.summary] : 'content' in m ? m.content : m;
+  const key = createHash('sha256').update(JSON.stringify([m.role, m.customType, body])).digest('hex');
+  return `${m.timestamp}:${key}`;
 }
 function add(ids: Map<Host | string, string[]>, key: Host | string, id: string) {
   const group = ids.get(key);

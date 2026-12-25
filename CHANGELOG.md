@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.2.1] - 2026-12-25
+
+- Aligned Pi `usableWindow` with `compaction.reserveTokens` and deep-merged per-model `compaction.modelOverrides` via `pi.getSettings()?.compaction` (with global/project `settings.json` fallback), and documented practical `400K`–`500K` daily window tuning in `README.md` (#19, fixes #8).
+- Persisted session-local Pi telemetry counters (saved tokens, local/native compactions, and offload totals) across resume and reload via bounded best-effort `penro-counters.json` caching with a 64 KiB regular-file guard (#15, #24).
+- Added the `/penro settings` interactive menu and customizable Pi footer layout (with optional zero-dependency Starline status pill hook isolated against third-party errors and corrupt-settings recovery) (#14).
+- Added the DSH plugin market index (`index.json`) backed by npm releases and fixed the DSH Web UI `busy` button state staying stuck across session switches (#12, #19).
+- Unified adapter-side `penro_context` argument validation across Pi and DSH (`src/tool.ts`) with explicit errors for mutually exclusive `queries`/`changes` and bounded, escaped unexpected-field diagnostics.
+- Added unified offline verification (`npm run verify:all` with multi-scale `128K`–`1M` window/reserve and repeated-fold scaling guards) and hardened 2-job npm Trusted Publishing (OIDC) with `main` ancestry, SemVer prerelease formatting, and fail-closed downgrade checks (#13, #24).
+
 ## [1.2.0] - 2026-12-23
 
 - Added native DeepSeek Harness (`@deepseek-ai/dsh >=0.3.0-rc.4`) Cordis bundle adapter (`cordis.patch.yml`, `penro-loop`, `penro-loop/dsh`) with `surfaceOp` replacement commits, surface-order parallel tool-call protection, protected host bootstrap/system/developer anchors, `compact-checkpoint` native compaction sync, `/penro` commands, and persisted per-session `freeze`/`preset` state (#5, #10).

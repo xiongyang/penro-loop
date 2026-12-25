@@ -1,4 +1,4 @@
-import type { Host } from './pi-common.ts';
+import type { Host } from './omp-messages.ts';
 
 const range = String.raw`(?:-\d+|L?\d+(?:(?:-|\.\.)(?:L?\d+)?|\+L?\d+)?)`;
 // Only a comma list makes 20:40 a range rather than two separate suffixes.
@@ -74,26 +74,4 @@ export function ompTools(pi: Host) {
     }
   }
   return { unavailable, reconcile };
-}
-
-export function ompToolArgs(api: string | undefined, args: Host): Host {
-  if (api !== 'openai-codex-responses' || (args?.action !== 'find' && args?.action !== 'replace')) return args;
-  const inactive = args.action === 'find' ? 'changes' : 'queries';
-  let result = args;
-  if (Array.isArray(args[inactive])) {
-    result = { ...args };
-    delete result[inactive];
-  }
-  if (args.action === 'replace' && Array.isArray(args.changes)) {
-    for (const [index, change] of args.changes.entries()) {
-      if (change?.correction !== false && change?.override !== false) continue;
-      if (result === args) result = { ...args };
-      if (result.changes === args.changes) result.changes = args.changes.slice();
-      const copy = { ...change };
-      if (copy.correction === false) delete copy.correction;
-      if (copy.override === false) delete copy.override;
-      result.changes[index] = copy;
-    }
-  }
-  return result;
 }
