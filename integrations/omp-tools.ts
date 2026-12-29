@@ -1,5 +1,6 @@
 import { formatHits } from '../src/lookup.ts';
-import { tool, validatePenroContextArgs } from '../src/tool.ts';
+import type { Replacement } from '../src/spi.ts';
+import { parsePenroContextArgs, tool } from '../src/tool.ts';
 import { blocks, type Host } from './omp-messages.ts';
 import { rememberOffload } from './omp-offload.ts';
 import type { PiSession } from './pi-session.ts';
@@ -129,21 +130,22 @@ export function registerOmpTools(
     approval: 'write',
     strict: true,
     async execute(id: string, args: Host, _signal: unknown, _update: unknown, ctx: Host) {
-      const action = validatePenroContextArgs(args);
+      const parsed = parsePenroContextArgs(args);
       const { core, callId } = prepare(ctx, id);
-      if (action === 'find') {
+      if (parsed.action === 'find') {
         const self = core.view().find(n => n.messages?.some(m => m.calls?.includes(callId)));
-        const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(core.find(args.queries)) || 'No matching current groups.'}`;
+        const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(core.find(parsed.queries as string[])) || 'No matching current groups.'}`;
         return {
           content: [{ type: 'text', text }],
           details: { status: 'context_lookup', self_id: self?.id },
         };
       }
-      const { receipt, commit } = core.replace(args.changes, callId);
+      const changes = parsed.changes as Replacement[];
+      const { receipt, commit } = core.replace(changes, callId);
       afterReplace(core, callId, commit);
       notice = '';
-      const first = args.changes[0];
-      const correction = core.preset === 'experimental' && Object.hasOwn(first, 'correction') && first.correction;
+      const first = changes[0];
+      const correction = core.preset === 'experimental' && Object.hasOwn(first, 'correction') && first.correction === true;
       actions.set(core, correction ? 'Correction' : receipt.replace(/\s+/g, ' ').slice(0, 40));
       refresh(ctx, core);
       return { content: [{ type: 'text', text: receipt }], details: { status: 'replaced', commit } };

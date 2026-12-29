@@ -120,21 +120,40 @@ test('OMP applies a solo replacement and counts the assistant usage once across 
 });
 
 for (const api of ['openai-codex-responses', 'openai-responses', 'anthropic-messages']) {
-  test(`OMP uses the shared validator on ${api} without silently discarding inactive fields`, async t => {
+  test(`OMP rejects conflicting fields and active experimental flags on ${api}`, async t => {
     const { ctx, lookup, execute, replace, view } = await host(t);
     ctx.model.api = api;
     const before = await view();
     const start_id = await lookup();
     const changes = [{ start_id, text: 'wrong action' }];
-    for (const extra of [[], changes]) await assert.rejects(lookup({ changes: extra }), /omit "changes"/);
-    for (const queries of [[], ['facts']]) {
-      await assert.rejects(execute('edit', { action: 'replace', queries, changes }), /omit "queries"/);
-    }
+    await assert.rejects(lookup({ changes }), /omit "changes"/);
+    await assert.rejects(execute('edit', { action: 'replace', queries: ['facts'], changes }), /omit "queries"/);
     await assert.rejects(lookup({ unused: true }), /unexpected field.*unused/);
-    await assert.rejects(replace(false, { correction: false, override: false }), /Invalid range/);
+    await assert.rejects(replace(false, { correction: true }), /requires the experimental preset/);
     assert.deepEqual(await view(), before);
   });
+
+  test(`OMP accepts empty schema placeholders on ${api}`, async t => {
+    const { ctx, lookup, replace, view } = await host(t);
+    ctx.model.api = api;
+    const start_id = await lookup();
+    for (const changes of [null, []]) assert.equal(await lookup({ changes }), start_id);
+    await replace(false, { end_id: null, correction: false, override: false }, { queries: [] });
+    assert.match((await view())[1].content, /<penro_summary[^>]*>.*condensed facts/s);
+  });
 }
+
+test('OMP uses the validated query snapshot and ignores inherited changes', async t => {
+  const { execute } = await host(t);
+  let reads = 0;
+  const result = await execute('lookup', {
+    action: 'find',
+    get queries() { return ++reads === 1 ? ['facts'] : ['unrelated']; },
+  });
+  assert.match(result.content[0].text, /facts/);
+  const inherited = { changes: [{ start_id: 'r000001', text: 'unexpected' }] };
+  await assert.rejects(execute('edit', Object.assign(Object.create(inherited), { action: 'replace' })), /No selected changes/);
+});
 
 test('OMP native compaction preserves provider replay data and the identical retained row', async t => {
   const { replace, view, fire, branch } = await host(t);
