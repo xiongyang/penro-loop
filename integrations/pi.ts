@@ -11,11 +11,12 @@ import {
   type HostOptions,
   type Message,
   type MessageContent,
+  type Replacement,
 } from '../src/spi.ts';
 import { summaryMessage, receiptMessage, withContextInstructions } from '../src/prompts.ts';
 import { formatHits } from '../src/lookup.ts';
 import { PiSession } from './pi-session.ts';
-import { tool, validatePenroContextArgs } from '../src/tool.ts';
+import { parsePenroContextArgs, tool } from '../src/tool.ts';
 import { estimateTextTokens } from '../src/measure.ts';
 
 // Only the host-owned event boundary is dynamic. No SDK resolution at load time.
@@ -579,21 +580,23 @@ export function createPiExtension(options: PiOptions = {}) {
       parameters: tool.schema,
       executionMode: 'sequential',
       async execute(callId: string, args: Host, _signal: unknown, _update: unknown, ctx: Host) {
-        const actionName = validatePenroContextArgs(args);
+        const parsed = parsePenroContextArgs(args);
         const core = coreFor(ctx),
           messages = projection(ctx);
         if (messages) exchange(messages, core, ctx);
-        if (actionName === 'find') {
+        if (parsed.action === 'find') {
           const self = core.view().find((n) => n.messages?.some((m) => m.calls?.includes(callId)));
-          const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(core.find(args.queries)) || 'No matching current groups.'}`;
+          const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(core.find(parsed.queries as string[])) || 'No matching current groups.'}`;
           return {
             content: [{ type: 'text', text }],
             details: { status: 'context_lookup', self_id: self?.id },
           };
         }
-        const result = core.replace(args.changes, callId);
+        const changes = parsed.changes as Replacement[];
+        const result = core.replace(changes, callId);
         noticeKind = '';
-        const isCorrection = core.preset === 'experimental' && Object.hasOwn(args.changes[0], 'correction') && args.changes[0].correction;
+        const isCorrection =
+          core.preset === 'experimental' && Object.hasOwn(changes[0], 'correction') && changes[0].correction === true;
         action = isCorrection ? 'Correction' : result.receipt.replace(/\s+/g, ' ').slice(0, 40);
         refresh(ctx, core);
         return {

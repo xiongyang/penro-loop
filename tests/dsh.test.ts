@@ -982,23 +982,90 @@ test('DSH client script resets busy and guards stale actions across session swit
   assert.match(source, /sessionRef\.current === targetSession && actionGenRef\.current === actionGen\) setBusy\(false\)/);
 });
 
-test('DSH penro_context reports actionable errors when queries and changes are mixed', async (t) => {
+test('DSH penro_context handles empty placeholders and reports actionable errors on conflicting args', async (t) => {
   const { workspace, directory } = tmpSession(t);
   const { ctx, tools, emitSync } = createFakeCordis();
-  createDshPlugin({ dshHome: directory }).apply(ctx);
+  let capturedCore: any;
+  createDshPlugin({ dshHome: directory, onCore: (core) => (capturedCore = core) }).apply(ctx);
   const penroTool = tools.get('penro_context')!;
   const session = new FakeDshSession('dsh-arg-check', workspace, (s, ev) => emitSync('session/event', s, ev));
   const agent = { session, options: { provider: 'mock', model: 'gpt-6-astra' } };
+  for (const [args, pattern] of [
+    [{ action: 'replace', queries: ['old'], changes: [] }, /action="replace" requires "changes", not "queries"/],
+    [{ action: 'find', changes: [{ start_id: 'r000001', text: 'x' }] }, /action="find" requires "queries", not "changes"/],
+    [{ action: 'find', queries: ['old'], changes: [{ start_id: 'r000001', text: 'x' }] }, /omit "changes" when action is "find"/],
+    [{ action: 'find', queries: ['old'], extra: true }, /unexpected field\(s\) "extra" \(allowed: action, queries, changes\)/],
+  ] as const) await assert.rejects(penroTool.execute(args, { callId: 'c-bad', agent }), pattern);
+
+  for (const changes of [null, []] as const) {
+    const findArgs = Object.freeze({ action: 'find', queries: ['old'], changes });
+    assert.equal((await penroTool.execute(findArgs, { callId: 'c-find', agent })).status, 'context_lookup');
+    assert.equal(findArgs.changes, changes);
+  }
+
+  session.append('user/message', userMsg('Analyze logs'), { surfaceOp: 'append' });
+  session.append('assistant/message', { turn: 1, step: 1, message: assistantMsg([{ type: 'text', text: 'Verbose log output' }]) }, { surfaceOp: 'append' });
+  session.append('tool/result', { turn: 1, step: 2, message: toolResultMsg('orphan_call', 'orphan output') }, { surfaceOp: 'append' });
+  session.append('user/message', userMsg('Continue'), { surfaceOp: 'append' });
+
+  const lookup = await penroTool.execute({ action: 'find', queries: ['Verbose log output'], changes: [] }, { callId: 'dsh-find', agent });
+  const targetId = lookup.text.match(/\b(r\d{6,})\b/)?.[1];
+  const orphanId = capturedCore.view().find((n: any) => n.messages?.some((m: any) => m.resultFor === 'orphan_call'))?.id;
+  assert.ok(targetId && orphanId);
+
+  // Inherited prototype queries/changes must be ignored by DSH execute().
   await assert.rejects(
-    penroTool.execute({ action: 'replace', queries: ['old'], changes: [] }, { callId: 'c1', agent }),
-    /omit "queries" when action is "replace"/,
+    penroTool.execute(Object.assign(Object.create({ queries: ['Verbose log output'] }), { action: 'find' }), { callId: 'inh-find', agent }),
+    /Supply 1–8 nonempty literal search phrases/,
   );
   await assert.rejects(
-    penroTool.execute({ action: 'find', queries: ['old'], changes: [] }, { callId: 'c2', agent }),
-    /omit "changes" when action is "find"/,
+    penroTool.execute(Object.assign(Object.create({ changes: [{ start_id: targetId, text: 'leaked' }] }), { action: 'replace' }), { callId: 'inh-replace', agent }),
+    /No selected changes/,
   );
-  await assert.rejects(
-    penroTool.execute({ action: 'find', queries: ['old'], extra: true }, { callId: 'c3', agent }),
-    /unexpected field\(s\) "extra" \(allowed: action, queries, changes\)/,
+
+  // Inherited end_id must be ignored by DSH preflightRequestedChanges (spanning into orphanId fails tool-pair closure).
+  const callId = 'dsh-strict-replace';
+  const change = Object.freeze(
+    Object.assign(Object.create({ end_id: orphanId }), {
+      start_id: targetId,
+      text: 'Logs summarized.',
+      correction: false,
+      override: false,
+    }),
   );
+  const replaceArgs = Object.freeze({ action: 'replace', queries: null, changes: Object.freeze([change]) });
+  session.append(
+    'assistant/message',
+    { turn: 2, step: 1, message: assistantMsg([{ type: 'tool-call', id: callId, name: 'penro_context', arguments: JSON.stringify(replaceArgs) }]) },
+    { surfaceOp: 'append' },
+  );
+  const firstRes = await penroTool.execute(replaceArgs, { callId, agent });
+  assert.equal(firstRes.status, 'replaced');
+  assert.equal(replaceArgs.queries, null);
+  session.append('tool/result', { turn: 2, step: 1, message: toolResultMsg(callId, firstRes.text) }, { surfaceOp: 'append' });
+
+  // Getter TOCTOU guard: end_id is snapshotted once so DSH preflight and archive normalization cannot diverge.
+  session.append('assistant/message', { turn: 2, step: 2, message: assistantMsg([{ type: 'text', text: 'More logs' }]) }, { surfaceOp: 'append' });
+  session.append('user/message', userMsg('Next step'), { surfaceOp: 'append' });
+  const lookup2 = await penroTool.execute({ action: 'find', queries: ['More logs'] }, { callId: 'dsh-find-2', agent });
+  const targetId2 = lookup2.text.match(/\b(r\d{6,})\b/)?.[1];
+  assert.ok(targetId2);
+  let endIdReads = 0;
+  const getterChange: Record<string, unknown> = { start_id: targetId2, text: 'Condensed more logs.' };
+  Object.defineProperty(getterChange, 'end_id', {
+    enumerable: true,
+    get() {
+      endIdReads++;
+      return endIdReads === 1 ? targetId2 : orphanId;
+    },
+  });
+  const callId2 = 'dsh-getter-replace';
+  const getterArgs = { action: 'replace', changes: [getterChange] };
+  session.append(
+    'assistant/message',
+    { turn: 3, step: 1, message: assistantMsg([{ type: 'tool-call', id: callId2, name: 'penro_context', arguments: JSON.stringify({ action: 'replace', changes: [{ start_id: targetId2, end_id: targetId2, text: 'Condensed more logs.' }] }) }]) },
+    { surfaceOp: 'append' },
+  );
+  assert.equal((await penroTool.execute(getterArgs, { callId: callId2, agent })).status, 'replaced');
+  assert.equal(endIdReads, 1);
 });

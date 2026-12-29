@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { statSync, readlinkSync, symlinkSync, writeFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { PenroLoop, type Message } from '../src/spi.ts';
+import { PenroLoop, type Message, type Replacement } from '../src/spi.ts';
+import { parsePenroContextArgs, tool } from '../src/tool.ts';
 import { recoverBody, readable } from '../src/structure-view.ts';
 import { session } from './session.ts';
 
@@ -100,4 +101,232 @@ test('ordinary prose about edits remains a protected request', (t) => {
     ]);
     assert.throws(() => loop.replace([{ start_id: request.id, text: null }]), /Latest user request/);
   }
+});
+
+test('replace normalizes false/null optional change fields without mutation and splits invalid change errors', (t) => {
+  const raw = (value: unknown) => value as Replacement;
+  for (const preset of ['paper-v1', 'latest', 'experimental'] as const) {
+    const loop = new PenroLoop({ ...session(t), preset });
+    const [a, b] = loop.sync([
+      { id: 'u1', role: 'user', content: 'old prompt' },
+      { id: 'a1', role: 'assistant', content: 'old verbose answer' },
+      { id: 'u2', role: 'user', content: 'current request' },
+    ]);
+
+    const strictChange = Object.freeze({
+      start_id: a.id,
+      end_id: null,
+      text: 'summary one',
+      correction: false,
+      override: false,
+    });
+    const first = loop.replace([raw(strictChange)]).messages;
+    assert.match(first[0].text!, /^summary one/);
+    assert.deepEqual(strictChange, { start_id: a.id, end_id: null, text: 'summary one', correction: false, override: false });
+
+    const nullFlags = Object.freeze({ start_id: b.id, text: 'summary two', correction: null, override: null });
+    const second = loop.replace([raw(nullFlags)]).messages;
+    assert.match(second[1].text!, /^summary two/);
+
+    for (const [bad, pattern] of [
+      [null, /Invalid change: expected an object with start_id and text \(got null\)/],
+      [['r000001'], /Invalid change: expected an object with start_id and text \(got array\)/],
+      [{ start_id: second[0].id, text: 'x', reason: 'cleanup' }, /Invalid change: unknown field\(s\) "reason" \(allowed: start_id, end_id, text/],
+      [{ start_id: 'r12', text: 'x' }, /Invalid change: start_id must be a current ID such as r000123 \(got "r12"\)/],
+      [{ start_id: second[0].id, end_id: 'r12', text: 'x' }, /Invalid change: end_id must be a current ID such as r000123 \(got "r12"\)/],
+      [{ start_id: second[0].id, text: 'x', correction: 'yes' }, /Invalid change: expected boolean "correction" \(got "yes"\)/],
+      [{ start_id: second[0].id, text: 'x', override: 1 }, /Invalid change: expected boolean "override" \(got 1\)/],
+    ] as const) assert.throws(() => loop.replace([raw(bad)]), pattern);
+
+    if (preset !== 'experimental') {
+      for (const field of ['correction', 'override'] as const) {
+        assert.throws(
+          () => loop.replace([{ start_id: second[0].id, text: 'x', [field]: true }]),
+          new RegExp(`Invalid change: "${field}: true" requires the experimental preset \\(active preset: "${preset}"\\)`),
+        );
+      }
+    } else {
+      assert.throws(
+        () => loop.replace([{ start_id: second[0].id, text: 'x', correction: true, override: true }]),
+        /Choose one correction mode for a single summary/,
+      );
+      const corrected = loop.replace([{ start_id: second[0].id, text: 'fact fix', correction: true, override: false }]).messages;
+      assert.match(corrected.at(-1)!.text!, /Correction.*fact fix/);
+      const rewritten = loop.replace([{ start_id: second[0].id, text: 'longer rewrite text', correction: false, override: true }]).messages;
+      assert.match(rewritten[0].text!, /^longer rewrite text/);
+    }
+  }
+});
+
+function matchesJsonSchema(schema: Record<string, unknown>, value: unknown): boolean {
+  if (Array.isArray(schema.anyOf)) {
+    return schema.anyOf.some((branch) => matchesJsonSchema(branch as Record<string, unknown>, value));
+  }
+  if (Array.isArray(schema.enum) && !schema.enum.includes(value)) return false;
+  switch (schema.type) {
+    case 'null':
+      return value === null;
+    case 'boolean':
+      return typeof value === 'boolean';
+    case 'string':
+      if (typeof value !== 'string') return false;
+      if (typeof schema.minLength === 'number' && value.length < schema.minLength) return false;
+      if (typeof schema.pattern === 'string' && !new RegExp(schema.pattern).test(value)) return false;
+      return true;
+    case 'array':
+      if (!Array.isArray(value)) return false;
+      if (typeof schema.minItems === 'number' && value.length < schema.minItems) return false;
+      if (typeof schema.maxItems === 'number' && value.length > schema.maxItems) return false;
+      return !schema.items || value.every((item) => matchesJsonSchema(schema.items as Record<string, unknown>, item));
+    case 'object': {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+      const rec = value as Record<string, unknown>;
+      const props = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
+      if (Array.isArray(schema.required) && schema.required.some((k) => !Object.hasOwn(rec, k as string))) return false;
+      for (const [k, v] of Object.entries(rec)) {
+        if (!Object.hasOwn(props, k)) {
+          if (schema.additionalProperties === false) return false;
+          continue;
+        }
+        if (!matchesJsonSchema(props[k], v)) return false;
+      }
+      return true;
+    }
+    default:
+      return true;
+  }
+}
+
+test('penro_context JSON Schema accepts strict-schema placeholders and rejects invalid shapes', () => {
+  const schema = tool.schema as Record<string, unknown>;
+  for (const valid of [
+    { action: 'find', queries: ['needle'] },
+    { action: 'find', queries: ['needle'], changes: null },
+    { action: 'find', queries: ['needle'], changes: [] },
+    { action: 'replace', changes: [{ start_id: 'r000001', text: 'summary' }] },
+    { action: 'replace', queries: null, changes: [{ start_id: 'r000001', end_id: null, text: 'summary', correction: false, override: false }] },
+    { action: 'replace', queries: [], changes: [{ start_id: 'r000001', end_id: 'r000002', text: null, correction: null, override: null }] },
+  ]) {
+    assert.equal(matchesJsonSchema(schema, valid), true, `schema must accept ${JSON.stringify(valid)}`);
+  }
+  for (const invalid of [
+    { action: 'read', queries: ['x'] },
+    { action: 'find', queries: ['x'], extra: true },
+    { action: 'find', queries: [''] },
+    { action: 'find', queries: Array(9).fill('x') },
+    { action: 'replace', changes: [{ start_id: 'r12', text: 'x' }] },
+    { action: 'replace', changes: [{ start_id: 'r000001', end_id: 'r12', text: 'x' }] },
+    { action: 'replace', changes: [{ start_id: 'r000001', text: 'x', correction: 'yes' }] },
+    { action: 'replace', changes: [{ start_id: 'r000001', text: 'x', reason: 'extra' }] },
+    { action: 'replace', changes: [{ start_id: 'r000001' }] },
+  ]) {
+    assert.equal(matchesJsonSchema(schema, invalid), false, `schema must reject ${JSON.stringify(invalid)}`);
+  }
+});
+
+test('replace snapshots change inputs once so getters cannot diverge between validation and SPI handling', (t) => {
+  const loop = new PenroLoop({ ...session(t), preset: 'experimental' });
+  const [a] = loop.sync([
+    { id: 'u1', role: 'user', content: 'old prompt' },
+    { id: 'u2', role: 'user', content: 'current request' },
+  ]);
+  const [summary] = loop.replace([{ start_id: a.id, text: 'old summary' }]).messages;
+  let startReads = 0;
+  let correctionReads = 0;
+  const dynamicChange = {} as Replacement;
+  Object.defineProperties(dynamicChange, {
+    start_id: {
+      enumerable: true,
+      get() {
+        startReads++;
+        return startReads === 1 ? summary.id : 'r999999';
+      },
+    },
+    text: { enumerable: true, value: 'updated fact' },
+    correction: {
+      enumerable: true,
+      get() {
+        correctionReads++;
+        return correctionReads === 1;
+      },
+    },
+  });
+  const res = loop.replace([dynamicChange]);
+  assert.equal(startReads, 1);
+  assert.equal(correctionReads, 1);
+  assert.equal(res.receipt, 'Appended correction to ' + summary.id);
+  assert.match(res.messages.at(-1)!.text!, /Correction.*updated fact/);
+
+  // A getter deleting a sibling own key must never expose an inherited __proto__ endpoint across presets.
+  for (const preset of ['paper-v1', 'latest', 'experimental'] as const) {
+    const l = new PenroLoop({ ...session(t), preset });
+    const [g1, g2, g3] = l.sync([
+      { id: 'm1', role: 'user', content: 'first' },
+      { id: 'm2', role: 'assistant', content: 'second' },
+      { id: 'm3', role: 'assistant', content: 'third' },
+      { id: 'm4', role: 'user', content: 'current' },
+    ]);
+    const deletingChange = Object.create({ end_id: g3.id }) as Record<string, unknown>;
+    Object.defineProperties(deletingChange, {
+      start_id: {
+        enumerable: true,
+        get() {
+          delete deletingChange.end_id;
+          return g1.id;
+        },
+      },
+      end_id: { enumerable: true, configurable: true, value: g1.id },
+      text: { enumerable: true, value: null },
+    });
+    const after = l.replace([deletingChange as unknown as Replacement]).messages;
+    assert.deepEqual(
+      after.map((n) => n.id),
+      [g2.id, g3.id, l.view().at(-1)!.id],
+    );
+  }
+
+  // Repeated references to the same change object deduplicate to a single snapshot, and unknown getters are never invoked.
+  const l2 = new PenroLoop({ ...session(t), preset: 'latest' });
+  const [n1, n2] = l2.sync([
+    { id: 'd1', role: 'user', content: 'one' },
+    { id: 'd2', role: 'assistant', content: 'two' },
+    { id: 'd3', role: 'user', content: 'latest' },
+  ]);
+  let dupReads = 0;
+  const dupChange = {} as Replacement;
+  Object.defineProperty(dupChange, 'start_id', {
+    enumerable: true,
+    get() {
+      dupReads++;
+      return dupReads === 1 ? n1.id : n2.id;
+    },
+  });
+  Object.defineProperty(dupChange, 'text', { enumerable: true, value: null });
+  assert.throws(() => l2.replace([dupChange, dupChange]), /Overlapping or incomplete groups/);
+  assert.equal(dupReads, 1);
+
+  let unknownGetterCalled = false;
+  const badFieldChange: Record<string, unknown> = { start_id: n1.id, text: null };
+  Object.defineProperty(badFieldChange, 'evil', {
+    enumerable: true,
+    get() {
+      unknownGetterCalled = true;
+      return 'boom';
+    },
+  });
+  assert.throws(() => l2.replace([badFieldChange as unknown as Replacement]), /unknown field\(s\) "evil"/);
+  assert.equal(unknownGetterCalled, false);
+
+  let ninthQueryCalled = false;
+  const bigQueries = Array.from({ length: 8 }, () => 'q');
+  Object.defineProperty(bigQueries, 8, {
+    enumerable: true,
+    get() {
+      ninthQueryCalled = true;
+      return 'ninth';
+    },
+  });
+  const parsedBig = parsePenroContextArgs({ action: 'find', queries: bigQueries });
+  assert.equal(parsedBig.action, 'find');
+  assert.equal(ninthQueryCalled, false);
 });
